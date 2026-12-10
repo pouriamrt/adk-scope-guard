@@ -23,6 +23,7 @@ That matters once a model decides what gets written. In the live demo below, a u
 ## Install
 
 ```bash
+uv add adk-scope-guard   # or: pip install adk-scope-guard (once released on PyPI)
 uv add git+https://github.com/pouriamrt/adk-scope-guard
 ```
 
@@ -136,6 +137,14 @@ uv run ruff format . && uv run ruff check .
 ty check --error-on-warning
 uv run bandit -r src/
 ```
+
+## Releasing
+
+Releases go to PyPI from GitHub Actions with trusted publishing (no API tokens).
+
+1. One-time: on pypi.org add a pending trusted publisher with owner `pouriamrt`, repository `adk-scope-guard`, workflow `release.yml`, environment `pypi`.
+2. One-time: create the `pypi` environment in the GitHub repo settings.
+3. Bump `version` in `pyproject.toml` and merge it, then `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag must match the version or the build fails.
 
 ## License
 
