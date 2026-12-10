@@ -9,13 +9,11 @@ from google.adk.tools.tool_context import ToolContext
 
 from adk_scope_guard.policy import (
     MEMORY_NAMESPACE,
-    PENDING_KEY,
     TEMP_PREFIX,
     USER_PREFIX,
     ScopePolicy,
     Verdict,
-    load_pending,
-    record_sighting,
+    judge_memory_write,
 )
 
 _KEY = re.compile(r"[a-z0-9_]{1,64}")
@@ -53,18 +51,21 @@ def make_remember_tool(policy: ScopePolicy) -> FunctionTool:
         # Same rule the plugin applies, so the reply never promises a write it will drop.
         if policy.classify(state_key) is Verdict.DENY:
             return _rejected(f"{scope} memory is turned off for this app")
-        tool_context.state[state_key] = value
         if scope != "user":
+            tool_context.state[state_key] = value
             return {"status": "stored", "key": state_key, "detail": f"kept for this {scope}"}
 
-        promoted, _ = record_sighting(
-            load_pending(tool_context.state.get(PENDING_KEY)),
+        verdict, _ = judge_memory_write(
+            tool_context.state.to_dict(),
             state_key,
             value,
             tool_context.session.id,
             policy.promote_after_sessions,
         )
-        if promoted:
+        if verdict is Verdict.DENY:
+            return _rejected("too many memories are waiting for confirmation")
+        tool_context.state[state_key] = value
+        if verdict is Verdict.ALLOW:
             return {
                 "status": "stored",
                 "key": state_key,

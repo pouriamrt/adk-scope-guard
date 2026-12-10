@@ -1,6 +1,6 @@
 [project]
 name = "adk-scope-guard"
-version = "0.1.0"
+version = "0.1.1"
 description = "Scope firewall for Google ADK session state: policy-checked app:/user: writes and earned memory promotion."
 readme = "README.md"
 authors = [

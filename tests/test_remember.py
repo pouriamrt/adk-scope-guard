@@ -5,6 +5,7 @@ from __future__ import annotations
 from conftest import call
 
 from adk_scope_guard import ScopeGuardPlugin, ScopePolicy
+from adk_scope_guard.policy import MAX_PENDING, pending_key, record_sighting
 
 
 def _harness(harness_factory, policy: ScopePolicy | None = None):
@@ -90,3 +91,20 @@ async def test_user_scope_is_rejected_when_memory_is_disabled(harness_factory):
     responses = await h.run([call("remember", key="diet", value="vegan", scope="user")])
     assert responses[0]["status"] == "rejected"
     assert "user:memory.diet" not in await h.fresh_state()
+
+
+async def test_a_user_at_the_candidate_cap_gets_rejected_not_held(harness_factory):
+    _, entry = record_sighting(None, "v", "old", 2)
+    full = {pending_key(f"user:memory.k{i}"): entry for i in range(MAX_PENDING)}
+    h = _harness(harness_factory)
+    await h.service.create_session(app_name="test_app", user_id="alice", state=full)
+    responses = await h.run(
+        [
+            call("remember", key="new", value="v", scope="user"),
+            call("write_state", key="user:memory.other", value="v"),
+        ]
+    )
+    assert responses[0]["status"] == "rejected"
+    state = await h.fresh_state()
+    assert pending_key("user:memory.other") not in state
+    assert "user:memory.other" not in state

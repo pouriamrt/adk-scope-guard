@@ -11,13 +11,7 @@ from google.adk.events.event import Event
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.function_tool import FunctionTool
 
-from adk_scope_guard.policy import (
-    PENDING_KEY,
-    ScopePolicy,
-    Verdict,
-    load_pending,
-    record_sighting,
-)
+from adk_scope_guard.policy import ScopePolicy, Verdict, judge_memory_write, pending_key
 from adk_scope_guard.tool import make_remember_tool
 
 logger = logging.getLogger("adk_scope_guard")
@@ -72,18 +66,24 @@ class ScopeGuardPlugin(BasePlugin):
             return None
         session = invocation_context.session
         committed = self._committed.setdefault(_run_key(invocation_context), {})
-        # Read candidates from committed state: a tool may already have overwritten
-        # the live copy in this same event.
-        original = load_pending(committed.get(PENDING_KEY))
-        pending = original
+        # Candidates are judged against committed state: a tool may already have
+        # overwritten the live copy in this same event. Updates are applied after
+        # the loop, so a forged record in the delta can't delete a real one.
+        updates: dict[str, dict[str, Any] | None] = {}
 
         for key in list(delta):
             verdict = self.policy.classify(key)
             if verdict is Verdict.HOLD:
-                promoted, pending = record_sighting(
-                    pending, key, delta[key], session.id, self.policy.promote_after_sessions
+                # Include this event's earlier updates, so the cap counts them too.
+                verdict, entry = judge_memory_write(
+                    {**committed, **updates},
+                    key,
+                    delta[key],
+                    session.id,
+                    self.policy.promote_after_sessions,
                 )
-                verdict = Verdict.ALLOW if promoted else Verdict.HOLD
+                if verdict is not Verdict.DENY:
+                    updates[pending_key(key)] = entry
             if verdict is Verdict.ALLOW:
                 committed[key] = copy.deepcopy(delta[key])
                 continue
@@ -92,10 +92,12 @@ class ScopeGuardPlugin(BasePlugin):
             # Keys only: values may be personal data.
             logger.info("scope_guard %s %s (session %s)", verdict, key, session.id)
 
-        if pending != original:
-            delta[PENDING_KEY] = pending
-            session.state[PENDING_KEY] = copy.deepcopy(pending)
-            committed[PENDING_KEY] = copy.deepcopy(pending)
+        # ADK state has no delete, so a promoted candidate is cleared by storing None.
+        for pkey, entry in updates.items():
+            if committed.get(pkey) != entry:
+                delta[pkey] = entry
+                session.state[pkey] = copy.deepcopy(entry)
+                committed[pkey] = copy.deepcopy(entry)
         return None
 
 

@@ -107,7 +107,7 @@ The plugin runs in `on_event_callback`. ADK calls that before `session_service.a
 
 When a run starts, the plugin copies the committed session state. A denied key is put back to that value in `session.state`, or removed if it had none. Candidate counts are read from this copy rather than the live state, because a tool could otherwise write a fake count and the memory it promotes in the same event. A test covers that attack.
 
-Candidates are stored per user under `user:_scope_guard_pending`, as a hash of the value plus the IDs of the sessions it was seen in. No tool can write that key.
+Each candidate gets its own key, `user:_scope_guard.pending.memory.<name>`, holding a hash of the value and the IDs of the sessions it was seen in. ADK merges `user:` state one key at a time, so two sessions working on different facts never overwrite each other's counts. Nothing outside the guard can write under `user:_scope_guard`. A user can have at most 256 facts waiting; beyond that, new ones are rejected.
 
 ## Limits
 
@@ -116,7 +116,7 @@ Know these before relying on it:
 - **Register the guard first, and trust the plugins after it.** ADK stops calling `on_event_callback` at the first plugin that returns an event, so a plugin ahead of the guard can skip it. A plugin after the guard can still add keys to the event before it is stored. Plugins are your own configuration, so the guard treats them as trusted.
 - **`state_delta` passed to `run_async` is not checked.** ADK appends the user message without running plugin event callbacks. It counts as trusted caller input, and a test pins this behaviour.
 - **Repeats are not proof or consent.** Anyone who can open two sessions as a user can promote a fact into that user's memory by saying it twice. Two sessions can also repeat the same wrong inference. The rule stops one-off mistakes and single-message injections. Where memory has to be right, set `memory_enabled=False` and write `user:` keys only from code that asks the user to confirm.
-- **Concurrent sessions of one user can race** on the candidate record. A plugin cannot update it atomically, so a slow session can lose another session's sighting, or bring back a count that should have been reset. In rare cases that promotes a fact one sighting early.
+- **Two sessions writing the same fact at the same time can race.** A plugin cannot update a candidate atomically, so one session can lose the other's sighting, or count from a record the other just reset, which can promote that fact one sighting early. Sessions working on different facts don't interfere.
 - **The `remember` reply is a prediction.** It is right for one call per key per turn. If the model calls `remember` twice for the same key in one turn, the writes merge and the last one wins, so an earlier reply may say `stored` for a value that was dropped. Either way, the guard still enforces the policy; only the message to the model is wrong.
 - **Don't give `remember` to an agent wrapped in `AgentTool`.** The child runs in a throwaway session, and the parent guard rejects the child's candidate record, so user memory written there never promotes. The child's reply can also say `stored` when nothing was stored.
 - **Tools running in parallel can see a denied value.** ADK merges their writes into one event after they finish, so a sibling tool that reads the key during the same batch sees it before the guard rolls it back.

@@ -13,8 +13,12 @@ APP_PREFIX = "app:"
 USER_PREFIX = "user:"
 TEMP_PREFIX = "temp:"
 MEMORY_NAMESPACE = "memory."
-PENDING_KEY = f"{USER_PREFIX}_scope_guard_pending"
-# shortcut: oldest candidates are evicted past this size; a per-key TTL would be fairer.
+# Everything under this prefix belongs to the guard; no tool may write it.
+RESERVED_PREFIX = f"{USER_PREFIX}_scope_guard"
+# One key per candidate: ADK merges user: state key by key, so concurrent sessions
+# writing different candidates cannot overwrite each other.
+PENDING_PREFIX = f"{RESERVED_PREFIX}.pending."
+# shortcut: new candidates are refused past this many per user; a TTL would be fairer.
 MAX_PENDING = 256
 
 
@@ -58,7 +62,7 @@ class ScopePolicy:
 
     def classify(self, key: str) -> Verdict:
         """Verdict for one state key, before promotion bookkeeping."""
-        if key == PENDING_KEY:
+        if key.startswith(RESERVED_PREFIX):
             return Verdict.DENY
         if key.startswith(APP_PREFIX):
             return _allowed(key.removeprefix(APP_PREFIX), self.app_keys)
@@ -74,46 +78,68 @@ def _allowed(name: str, patterns: tuple[str, ...]) -> Verdict:
     return Verdict.ALLOW if any(fnmatchcase(name, p) for p in patterns) else Verdict.DENY
 
 
-def load_pending(raw: Any) -> dict[str, dict[str, Any]]:
-    """Reads the stored candidate record, dropping anything malformed."""
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        key: {"h": entry["h"], "sessions": list(dict.fromkeys(entry["sessions"]))}
-        for key, entry in raw.items()
-        if isinstance(key, str)
-        and isinstance(entry, dict)
-        and isinstance(entry.get("h"), str)
-        and isinstance(entry.get("sessions"), list)
-        and all(isinstance(s, str) for s in entry["sessions"])
-    }
+def pending_key(state_key: str) -> str:
+    """Where the candidate record for a ``user:memory.*`` key is stored."""
+    return PENDING_PREFIX + state_key.removeprefix(USER_PREFIX)
+
+
+def load_entry(raw: Any) -> dict[str, Any] | None:
+    """Reads one stored candidate record, or None if it is missing or malformed."""
+    if not (
+        isinstance(raw, dict)
+        and isinstance(raw.get("h"), str)
+        and isinstance(raw.get("sessions"), list)
+        and all(isinstance(s, str) for s in raw["sessions"])
+    ):
+        return None
+    return {"h": raw["h"], "sessions": list(dict.fromkeys(raw["sessions"]))}
 
 
 def record_sighting(
-    pending: dict[str, dict[str, Any]],
+    entry: dict[str, Any] | None,
+    value: Any,
+    session_id: str,
+    threshold: int,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Counts one write of ``value`` seen in ``session_id`` against a candidate record.
+
+    Returns ``(promoted, new_entry)``. Promotion happens once the same value has
+    been seen in ``threshold`` distinct sessions; ``new_entry`` is then None, and
+    the record should be cleared. A different value restarts the count. ``entry``
+    is never mutated.
+    """
+    digest = _digest(value)
+    sessions = list(entry["sessions"]) if entry and entry["h"] == digest else []
+    if session_id not in sessions:
+        sessions.append(session_id)
+    if len(sessions) >= threshold:
+        return True, None
+    return False, {"h": digest, "sessions": sessions}
+
+
+def judge_memory_write(
+    state: dict[str, Any],
     key: str,
     value: Any,
     session_id: str,
     threshold: int,
-) -> tuple[bool, dict[str, dict[str, Any]]]:
-    """Counts one write of ``value`` to ``key`` seen in ``session_id``.
+) -> tuple[Verdict, dict[str, Any] | None]:
+    """Decides a ``user:memory.*`` write against the candidate record in ``state``.
 
-    Returns ``(promoted, new_pending)``. Promotion happens once the same value has
-    been seen in ``threshold`` distinct sessions; a different value restarts the
-    count. ``pending`` is never mutated.
+    Returns ``(verdict, new_entry)``: ALLOW when the write is promoted, HOLD while it
+    waits, DENY when the user already has ``MAX_PENDING`` candidates waiting. For
+    ALLOW and HOLD, store ``new_entry`` at ``pending_key(key)`` (None clears it).
     """
-    digest = _digest(value)
-    entry = pending.get(key)
-    sessions = list(entry["sessions"]) if entry and entry["h"] == digest else []
-    if session_id not in sessions:
-        sessions.append(session_id)
-    remaining = {k: v for k, v in pending.items() if k != key}
-    if len(sessions) >= threshold:
-        return True, remaining
-    remaining[key] = {"h": digest, "sessions": sessions}
-    while len(remaining) > MAX_PENDING:
-        remaining.pop(next(iter(remaining)))
-    return False, remaining
+    entry = load_entry(state.get(pending_key(key)))
+    if entry is None and pending_count(state) >= MAX_PENDING:
+        return Verdict.DENY, None
+    promoted, new_entry = record_sighting(entry, value, session_id, threshold)
+    return (Verdict.ALLOW if promoted else Verdict.HOLD), new_entry
+
+
+def pending_count(state: dict[str, Any]) -> int:
+    """How many candidates are waiting in ``state``."""
+    return sum(1 for k, v in state.items() if k.startswith(PENDING_PREFIX) and v is not None)
 
 
 def _digest(value: Any) -> str:

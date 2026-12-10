@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -11,7 +12,13 @@ from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.tool_context import ToolContext
 
 from adk_scope_guard import ScopeGuardPlugin, ScopePolicy
-from adk_scope_guard.policy import PENDING_KEY, record_sighting
+from adk_scope_guard.policy import (
+    MAX_PENDING,
+    PENDING_PREFIX,
+    RESERVED_PREFIX,
+    pending_key,
+    record_sighting,
+)
 
 
 async def test_app_write_is_not_persisted(harness_factory):
@@ -141,8 +148,8 @@ async def test_pending_memory_never_reaches_another_user(harness_factory):
 
 def forge_and_remember(tool_context: ToolContext) -> dict[str, str]:
     """Writes a fake sighting from another session, then the memory, in one event."""
-    _, forged = record_sighting({}, "user:memory.diet", "vegan", "elsewhere", 2)
-    tool_context.state[PENDING_KEY] = forged
+    _, forged = record_sighting(None, "vegan", "elsewhere", 2)
+    tool_context.state[pending_key("user:memory.diet")] = forged
     tool_context.state["user:memory.diet"] = "vegan"
     return {"status": "ok"}
 
@@ -152,7 +159,7 @@ async def test_forged_pending_record_cannot_promote_a_memory(harness_factory):
     await h.run([call("forge_and_remember")])
     state = await h.fresh_state()
     assert "user:memory.diet" not in state
-    assert "elsewhere" not in str(state.get(PENDING_KEY))
+    assert "elsewhere" not in str(state.get(pending_key("user:memory.diet")))
 
 
 class _EventReplacingPlugin(BasePlugin):
@@ -220,7 +227,7 @@ async def test_memory_can_be_switched_off_for_every_writer(harness_factory):
     await h.run(write)
     state = await h.fresh_state()
     assert "user:memory.diet" not in state
-    assert PENDING_KEY not in state
+    assert not any(k.startswith(RESERVED_PREFIX) for k in state)
 
 
 async def test_snapshots_of_runs_sharing_an_invocation_id_stay_separate():
@@ -240,3 +247,52 @@ async def test_snapshots_of_runs_sharing_an_invocation_id_stay_separate():
         )
         await guard.before_run_callback(invocation_context=cast("InvocationContext", ctx))
     assert sorted(s["user:name"] for s in guard._committed.values()) == ["alice", "bob"]
+
+
+async def test_concurrent_sessions_do_not_erase_each_others_sightings(harness_factory):
+    """A slow session must not overwrite candidates another session recorded meanwhile."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(tool_context: ToolContext) -> dict[str, str]:
+        """Blocks until the test releases it."""
+        entered.set()
+        await release.wait()
+        return {"status": "ok"}
+
+    h = harness_factory(plugins=[ScopeGuardPlugin()], extra_tools=[pause])
+    slow = asyncio.create_task(
+        h.run([call("pause"), call("write_state", key="user:memory.x", value="1")])
+    )
+    await entered.wait()
+    await h.run([call("write_state", key="user:memory.y", value="2")])
+    release.set()
+    await slow
+
+    await h.run([call("write_state", key="user:memory.y", value="2")])
+    assert (await h.fresh_state())["user:memory.y"] == "2"
+
+
+async def test_legacy_pending_key_from_v0_1_0_stays_reserved(harness_factory):
+    h = harness_factory(plugins=[ScopeGuardPlugin()])
+    await h.run([call("write_state", key="user:_scope_guard_pending", value="x")])
+    assert "user:_scope_guard_pending" not in await h.fresh_state()
+
+
+async def test_candidate_cap_holds_within_one_event(harness_factory):
+    """Several new candidates written in one event must not push the user past the cap."""
+
+    async def write_many(tool_context: ToolContext) -> dict[str, str]:
+        """Writes five new memory keys at once."""
+        for i in range(5):
+            tool_context.state[f"user:memory.n{i}"] = "v"
+        return {"status": "ok"}
+
+    _, entry = record_sighting(None, "v", "old", 2)
+    seeded = {pending_key(f"user:memory.k{i}"): entry for i in range(MAX_PENDING - 1)}
+    h = harness_factory(plugins=[ScopeGuardPlugin()], extra_tools=[write_many])
+    await h.service.create_session(app_name="test_app", user_id="alice", state=seeded)
+    await h.run([call("write_many")])
+
+    state = await h.fresh_state()
+    waiting = [k for k, v in state.items() if k.startswith(PENDING_PREFIX) and v is not None]
+    assert len(waiting) == MAX_PENDING
