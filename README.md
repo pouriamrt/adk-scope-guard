@@ -1,5 +1,6 @@
 # adk-scope-guard
 
+[![PyPI](https://img.shields.io/pypi/v/adk-scope-guard)](https://pypi.org/project/adk-scope-guard/)
 [![CI](https://github.com/pouriamrt/adk-scope-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/pouriamrt/adk-scope-guard/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -23,8 +24,7 @@ That matters once a model decides what gets written. In the live demo below, a u
 ## Install
 
 ```bash
-uv add adk-scope-guard   # or: pip install adk-scope-guard (once released on PyPI)
-uv add git+https://github.com/pouriamrt/adk-scope-guard
+uv add adk-scope-guard   # or: pip install adk-scope-guard
 ```
 
 Needs Python 3.11+ and `google-adk>=2.16`.
